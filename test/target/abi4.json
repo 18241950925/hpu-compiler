@@ -1,0 +1,8 @@
+{
+  "isa": "hpu-objects64-v1.2",
+  "online_pmul": true,
+  "ntt_data_abi": 4,
+  "twiddle_chains": 8,
+  "mod_table_lines": 4,
+  "ddr_lines": 16384
+}
