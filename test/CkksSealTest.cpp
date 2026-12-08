@@ -1,9 +1,11 @@
+#include "TestVectors.h"
+
 #include "hpu/Dialect/Fhe/Fhe.h"
 #include "hpu/IR/Program.h"
 #include "hpu/Target/Delivery.h"
 #include "hpu/Target/Kernel.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Parser/Parser.h"
-#include "llvm/Support/Endian.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <seal/seal.h>
@@ -13,8 +15,6 @@
 #include <array>
 #include <cmath>
 #include <filesystem>
-#include <fstream>
-#include <iomanip>
 #include <stdexcept>
 
 using namespace hpu::target;
@@ -119,35 +119,12 @@ size_t compareNode(const hpu::poly::CkksSnapshot &actual,
   return expected.size() * n * level;
 }
 
-void writeWords(const std::filesystem::path &path,
-                llvm::ArrayRef<uint32_t> words) {
-  std::ofstream file(path, std::ios::binary);
-  for (uint32_t word : words) {
-    char bytes[4];
-    llvm::support::endian::write32le(bytes, word);
-    file.write(bytes, sizeof(bytes));
-  }
-  file.close();
-  check(bool(file), "could not write reference words");
-}
-
 void writeReference(const std::filesystem::path &directory,
                     const seal::SEALContext &context,
                     const KernelData &inputs, const Executable &exe,
                     const std::array<seal::Ciphertext, 3> &reference) {
   namespace json = llvm::json;
-  check(std::filesystem::create_directory(directory),
-        "reference output directory must be new");
-  auto output = std::filesystem::absolute(directory);
-  std::ofstream response(output / "inputs.rsp");
-  for (auto [index, binding] : llvm::enumerate(exe.inputs)) {
-    auto file = output / ("input_" + std::to_string(index) + ".u32.bin");
-    writeWords(file, inputs.find(binding.name)->second);
-    response << std::quoted("--input=" + binding.name + "=" + file.string())
-             << '\n';
-  }
-  response.close();
-  check(bool(response), "could not write input arguments");
+  auto output = hpu::test::writeInputs(directory, inputs, exe);
 
   auto keyContext = context.key_context_data();
   const auto &params = keyContext->parms();
@@ -180,7 +157,7 @@ void writeReference(const std::filesystem::path &directory,
         for (size_t k = 0; k < degree; ++k)
           words[limb * degree + k] =
               ciphertext.data(i)[limb * degree + sealIndex(k, degree)];
-      writeWords(output / name, words);
+      hpu::test::writeWords(output / name, words);
       components.emplace_back(std::move(name));
     }
     nodes.emplace_back(json::Object{{"node", node},
@@ -218,6 +195,8 @@ void run(const char *path, const char *referenceDirectory) {
   mlir::MLIRContext mlirContext(registry);
   auto module = mlir::parseSourceFile<mlir::ModuleOp>(path, &mlirContext);
   check(bool(module), "could not parse CKKS chain fixture");
+  auto entry = *module->getOps<mlir::func::FuncOp>().begin();
+  check(entry.getNumArguments() == 3, "expected two CKKS inputs and a relin key");
   auto scheme = *module->getOps<hpu::fhe::ContextOp>().begin();
 
   size_t n = scheme.getDegree();
@@ -255,10 +234,22 @@ void run(const char *path, const char *referenceDirectory) {
   }
   seal::Plaintext plaintext;
   seal::Ciphertext x, y;
-  encoder.encode(left, 0x1p35, plaintext);
-  encryptor.encrypt_symmetric(plaintext, x);
-  encoder.encode(right, 0x1p35, plaintext);
-  encryptor.encrypt_symmetric(plaintext, y);
+  auto encrypt = [&](unsigned index, const std::vector<double> &message,
+                     seal::Ciphertext &ciphertext) {
+    auto input =
+        mlir::cast<hpu::fhe::CiphertextType>(entry.getArgument(index).getType());
+    auto level = context.first_context_data();
+    while (level &&
+           level->parms().coeff_modulus().size() != size_t(input.getLevel()))
+      level = level->next_context_data();
+    check(bool(level), "CKKS fixture input level is missing in modified-SEAL");
+    double scale =
+        mlir::cast<mlir::FloatAttr>(input.getMetadata()).getValueAsDouble();
+    encoder.encode(message, level->parms_id(), scale, plaintext);
+    encryptor.encrypt_symmetric(plaintext, ciphertext);
+  };
+  encrypt(0, left, x);
+  encrypt(1, right, y);
 
   std::array<seal::Ciphertext, 3> reference;
   evaluator.multiply(x, y, reference[0]);

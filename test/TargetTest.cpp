@@ -1,3 +1,4 @@
+#include "hpu/Dialect/Fhe/Fhe.h"
 #include "hpu/Dialect/Target/Target.h"
 #include "../lib/Target/Banks.h"
 #include "hpu/IR/Program.h"
@@ -83,6 +84,107 @@ CompiledKernel build(ModuleOp source, const TargetConfig &target) {
   auto result = compile(source, target);
   check(mlir::succeeded(result), "kernel compilation failed");
   return std::move(*result);
+}
+
+uint32_t residue(int64_t value, uint32_t modulus) {
+  int64_t remainder = value % modulus;
+  return remainder < 0 ? remainder + modulus : remainder;
+}
+
+void bgvModSwitch(ModuleOp source, const TargetConfig &target) {
+  auto kernel = build(source, target);
+  const auto &exe = kernel.executable;
+  auto context = *source.getOps<hpu::fhe::ContextOp>().begin();
+  auto q = context.getQ();
+  uint32_t t = context.getTAttr().getInt();
+  check(q.size() == 4 && t == 65537, "unexpected BGV fixture parameters");
+  uint32_t initialFactor = powMod(q[3], t - 2, t);
+  uint32_t firstInverse = powMod(q[2], t - 2, t);
+  uint32_t secondInverse = powMod(q[1], t - 2, t);
+  uint32_t midFactor = uint64_t(initialFactor) * firstInverse % t;
+  uint32_t lastFactor = uint64_t(midFactor) * secondInverse % t;
+  const int64_t residues[] = {0, 1, t - 1, t, q[2] - 1};
+  auto drop = [&](int64_t value, uint32_t divisor, uint32_t inverse) {
+    uint32_t r = residue(value, divisor);
+    uint32_t u = residue(-int64_t(r % t) * inverse, t);
+    return (value - r) / divisor - u;
+  };
+  auto spectrum = [&](const Binding &binding, StringRef name, int64_t level,
+                      uint32_t factor) {
+    const auto &port = binding.schemePort;
+    auto component = port.getInteger("component");
+    check(binding.ntt && binding.limb < unsigned(level) && component &&
+              (*component == 0 || *component == 1) &&
+              binding.modulus == q[binding.limb] &&
+              port.getString("name") == name && port.getString("family") == "K" &&
+              port.getInteger("level") == level &&
+              port.getInteger("correction_factor") == factor,
+          "incorrect BGV ciphertext binding");
+    std::vector<uint32_t> coefficients(binding.degree);
+    for (unsigned i = 0; i < coefficients.size(); ++i) {
+      int64_t value = q[2] * (3 * i + 7 * *component) +
+                      residues[(i + *component) % std::size(residues)];
+      if (level < 3)
+        value = drop(value, q[2], firstInverse);
+      if (level < 2)
+        value = drop(value, q[1], secondInverse);
+      coefficients[i] = residue(value, binding.modulus);
+    }
+    return directEvaluation(coefficients, binding.root, binding.modulus);
+  };
+  check(exe.inputs.size() == 6 && exe.outputs.size() == 6 && initialFactor != 1,
+        "wrong BGV signature or trivial test factor");
+  KernelData inputs;
+  for (const auto &binding : exe.inputs)
+    inputs[binding.name] = spectrum(binding, "x", 3, initialFactor);
+  auto bound = require(hpu::target::bind(exe, inputs));
+  auto actual = require(verify(kernel, bound));
+  size_t midCount = 0, lastCount = 0;
+  for (const auto &binding : exe.outputs) {
+    bool mid = binding.schemePort.getString("name") == "mid";
+    auto expected = mid ? spectrum(binding, "mid", 2, midFactor)
+                        : spectrum(binding, "result", 1, lastFactor);
+    check(actual.outputs.find(binding.name)->second == expected,
+          "BGV mod_switch differs from independent integer reference");
+    if (mid)
+      ++midCount;
+    else
+      ++lastCount;
+  }
+  check(midCount == 4 && lastCount == 2, "BGV export levels differ");
+}
+
+void divideModTBoundary(mlir::MLIRContext &context, const TargetConfig &target) {
+  auto source = mlir::parseSourceString<ModuleOp>(R"mlir(
+!input = !hpupoly.rns<@r, [0, 1], "coeff">
+!output = !hpupoly.rns<@r, [0], "coeff">
+module {
+  "hpupoly.ring"() {sym_name = "r", degree = 128 : i64,
+    moduli = array<i64: 65537, 131072>} : () -> ()
+  func.func @divide(%x: !input {hpupoly.bind_name = "x"})
+      -> (!output {hpupoly.export_name = "result"}) {
+    %z = "hpupoly.divide_mod_t"(%x) {t = 4294967295 : i64} : (!input) -> !output
+    return %z : !output
+  }
+}
+)mlir", &context);
+  check(bool(source), "could not parse modulus boundary fixture");
+  auto kernel = build(*source, target);
+  KernelData inputs;
+  std::vector<uint32_t> expected;
+  constexpr uint64_t q = 65537, d = 131072, t = UINT32_MAX;
+  // The inverse of d = 2^17 is 2^15 modulo 2^32 - 1.
+  for (uint64_t i = 0; i < 128; ++i) {
+    uint64_t r = i * 997 % d;
+    uint64_t u = (t - (r * (1 << 15)) % t) % t;
+    inputs["x/q0"].push_back((d * i + r) % q);
+    inputs["x/q1"].push_back(r);
+    expected.push_back(residue(int64_t(i) - int64_t(u), q));
+  }
+  auto bound = require(hpu::target::bind(kernel.executable, inputs));
+  auto actual = require(verify(kernel, bound));
+  check(actual.outputs.find("result")->second == expected,
+        "divide_mod_t differs at the maximum target modulus");
 }
 
 void independentForward(ModuleOp source, const TargetConfig &target) {
@@ -350,16 +452,23 @@ void replayFailures(ModuleOp source, const TargetConfig &target) {
 } // namespace
 
 int main(int argc, char **argv) {
-  check(argc == 3, "expected paths to NTT fixtures");
+  check(argc == 3, "expected NTT fixtures or --bgv <source.mlir>");
   mlir::DialectRegistry registry;
   hpu::registerDialects(registry);
   mlir::MLIRContext context(registry);
-  auto ntt = mlir::parseSourceFile<ModuleOp>(argv[1], &context);
-  auto dense = mlir::parseSourceFile<ModuleOp>(argv[2], &context);
-  check(bool(ntt) && bool(dense), "could not parse NTT fixtures");
   TargetConfig target;
   target.onlinePmul = true;
   target.ddrLines = 16384;
+  if (StringRef(argv[1]) == "--bgv") {
+    auto source = mlir::parseSourceFile<ModuleOp>(argv[2], &context);
+    check(bool(source), "could not parse BGV fixture");
+    bgvModSwitch(*source, target);
+    divideModTBoundary(context, target);
+    return 0;
+  }
+  auto ntt = mlir::parseSourceFile<ModuleOp>(argv[1], &context);
+  auto dense = mlir::parseSourceFile<ModuleOp>(argv[2], &context);
+  check(bool(ntt) && bool(dense), "could not parse NTT fixtures");
   independentForward(*ntt, target);
   densePipeline(*dense, target);
   spillKernel(context, target);

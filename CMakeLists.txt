@@ -25,7 +25,7 @@ add_mlir_library(HPUIR
   lib/Dialect/Fhe/Fhe.cpp
   lib/Dialect/Poly/Poly.cpp
   lib/Dialect/Target/Target.cpp
-  lib/IR/Ckks.cpp
+  lib/IR/FheLowering.cpp
   lib/IR/Interpret.cpp
   lib/IR/VerifyProgram.cpp
   lib/Target/Allocate.cpp

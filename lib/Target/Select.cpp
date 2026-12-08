@@ -105,6 +105,7 @@ private:
                                 Opcode opcode);
   Limbs extend(poly::ExtendBasisOp op, ArrayRef<PolyType> types);
   Limbs divide(poly::DivideRoundOp op);
+  FailureOr<Limbs> divideModT(poly::DivideModTOp op);
   Value pointwise(Value lhs, Value rhs, StringRef kind);
   Value reduce(Value value, PolyType type);
   Value scale(Value value, uint64_t scalar);
@@ -349,13 +350,50 @@ Limbs Selection::divide(poly::DivideRoundOp op) {
   return result;
 }
 
+FailureOr<Limbs> Selection::divideModT(poly::DivideModTOp op) {
+  auto from = op.getInput().getType().getBasis();
+  auto to = op.getResult().getType().getBasis();
+  if (from.size() != to.size() + 1)
+    return op.emitOpError(
+        "HPU divide_mod_t requires exactly one dropped modulus");
+
+  const auto &input = values[op.getInput()];
+  auto dropped = llvm::find_if(
+      from, [&](int64_t limb) { return !llvm::is_contained(to, limb); });
+  Value residue = input[dropped - from.begin()];
+  auto droppedType = cast<PolyType>(residue.getType());
+  uint64_t divisor = droppedType.getModulus();
+  int64_t t = op.getTAttr().getInt();
+  auto error = [&] {
+    return op.emitOpError("cannot represent plaintext modulus t: ");
+  };
+  auto plaintext = PolyType::getChecked(
+      llvm::function_ref<InFlightDiagnostic()>(error), builder.getContext(),
+      droppedType.getDegree(), t, int64_t(0), StringRef("coeff_br"), int64_t(0));
+  if (!plaintext)
+    return failure();
+
+  // The canonical u in [0, t) makes r + divisor*u divisible by t.
+  // The quotient is (x - r) / divisor - u in each retained limb.
+  Value u = scale(reduce(residue, plaintext), t - inverseMod(divisor, t));
+  Limbs result;
+  for (int64_t limb : to) {
+    Value kept = input[positionOf(from, limb)];
+    auto type = cast<PolyType>(kept.getType());
+    Value difference = pointwise(kept, reduce(residue, type), "sub");
+    Value quotient = scale(difference, inverseMod(divisor, type.getModulus()));
+    result.push_back(pointwise(quotient, reduce(u, type), "sub"));
+  }
+  return result;
+}
+
 FailureOr<Limbs> Selection::lower(Operation &op) {
   auto type = cast<poly::RnsType>(op.getResult(0).getType());
   auto expected = lowerTypes(&op, type, op.getLoc());
   if (failed(expected))
     return failure();
-  if (isa<poly::NttOp, poly::InttOp, poly::ExtendBasisOp, poly::DivideRoundOp>(
-          op) &&
+  if (isa<poly::NttOp, poly::InttOp, poly::ExtendBasisOp, poly::DivideRoundOp,
+          poly::DivideModTOp>(op) &&
       !target.onlinePmul)
     return op.emitOpError(
         "HPU instruction selection needs target online_pmul=true for ABI 4");
@@ -389,6 +427,11 @@ FailureOr<Limbs> Selection::lower(Operation &op) {
     result = extend(extension, *expected);
   } else if (auto rounded = dyn_cast<poly::DivideRoundOp>(op)) {
     result = divide(rounded);
+  } else if (auto modT = dyn_cast<poly::DivideModTOp>(op)) {
+    auto reduced = divideModT(modT);
+    if (failed(reduced))
+      return failure();
+    result = std::move(*reduced);
   } else {
     return op.emitOpError(
         "HPU instruction selection has no lowering for this operation");

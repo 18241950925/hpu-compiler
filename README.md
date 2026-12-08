@@ -1,6 +1,6 @@
 # HPU 编译器
 
-当前实现提供 `hpufhe` 方案方言、`hpupoly` 数学方言、`hpu` 目标方言及 C++ builder。独立 NTT 内核和 CKKS 乘法、重线性化、rescale 三节点图共用指令选择、资源规划和主机回放流程。[架构规划](docs/architecture.md) · [IR 规范](docs/ir-design.md)
+当前实现提供 `hpufhe` 方案方言、`hpupoly` 数学方言、`hpu` 目标方言及 C++ builder。独立 NTT 内核、CKKS 三节点图以及 BFV、BGV 的相邻层 `mod_switch` 共用指令选择、资源规划和主机回放流程。[架构规划](docs/architecture.md) · [IR 规范](docs/ir-design.md)
 
 ## 构建和运行
 
@@ -71,6 +71,55 @@ cmake -S . -B build-mlir \
 cmake --build build-mlir --parallel
 ctest --test-dir build-mlir -R hpu-ckks --output-on-failure
 ```
+
+## 编译 BFV 相邻层降层
+
+```sh
+build-mlir/hpu-opt test/fhe/bfv-mod-switch.mlir --hpu-lower-fhe
+build-mlir/hpu-compile test/fhe/bfv-mod-switch.mlir --target test/target/abi4.json \
+  --emit-ir -o build-mlir/bfv-mod-switch
+ctest --test-dir build-mlir -R hpu-bfv --output-on-failure
+```
+
+`--hpu-lower-fhe` 根据入口密文的方案选择数学降级。BFV 接受密文输入和相邻层 `mod_switch`，每个分量在系数域用 `hpupoly.divide_round` 舍入除去最后一个活动 Q 模数。样例连续执行 Q3 → Q2 → Q1，并导出两次降层的密文。
+
+输入文件按自然系数序组织，例如 `x/c0/q0` 是第一个分量在第一个数据模数下的 u32le 系数。绑定器将每个 limb 转成系数位反序，主机验收同时检查自然序结果和 DDR 中的物理布局。设置 `HPU_MODIFIED_SEAL_DIR` 后，`hpu-bfv-modified-seal` 使用独立的 `Evaluator::mod_switch_to_next` 核对两个层级的全部导出系数。[BFV 样例](test/fhe/bfv-mod-switch.mlir)
+
+## 编译 BGV 相邻层降层
+
+```sh
+build-mlir/hpu-opt test/fhe/bgv-mod-switch.mlir --hpu-lower-fhe
+build-mlir/hpu-compile test/fhe/bgv-mod-switch.mlir --target test/target/abi4.json \
+  --emit-ir -o build-mlir/bgv-mod-switch
+ctest --test-dir build-mlir -R hpu-bgv --output-on-failure
+```
+
+BGV 密文在入口和出口使用 NTT 域。每个分量经过 `INTT → divide_mod_t → NTT`，清单的 `scheme_port.correction_factor` 记录对应层级的因子。相邻降层丢弃一个 Q 模数，模 t 修正使用目标模数表，要求 `t` 在 HPU 模数范围 `[65537, 2^32 - 1]` 内。
+
+样例从非 1 的因子开始，执行 Q3 → Q2 → Q1，并导出两个降层结果。基础回归覆盖丢弃 limb 的余数边界。设置 `HPU_MODIFIED_SEAL_DIR` 后，差分测试核对两个层级的 NTT 输出和 correction factor，并解密回放结果。[BGV 样例](test/fhe/bgv-mod-switch.mlir)
+
+## ST 候选用例
+
+配置上文的 modified-SEAL 后，用 `ctest --test-dir build-mlir -L st-candidate --output-on-failure` 运行六个候选用例。它们用固定输入对照 modified-SEAL，比较实际指令回放的输出和元数据，并检查解密结果。
+
+| 用例 | 参数和覆盖范围 |
+| --- | --- |
+| [ckks-chain-n128](test/fhe/ckks-chain-n128.mlir) | N=128，四个单素数 digit，乘法 → 重线性化 → rescale |
+| [ckks-chain-level3](test/fhe/ckks-chain-level3.mlir) | N=1024，从 Q3 开始，不同输入 scale，裁剪第二个 digit，输出 Q2 |
+| [bfv-mod-switch-n8192](test/fhe/bfv-mod-switch-n8192.mlir) | N=8192，Q3 → Q2 → Q1，核对两级系数与 DDR 位反序 |
+| [bfv-mod-switch-product](test/fhe/bfv-mod-switch-product.mlir) | N=128，输入是 modified-SEAL 生成的三分量乘积，Q4 → Q3 |
+| [bgv-mod-switch-n8192](test/fhe/bgv-mod-switch-n8192.mlir) | N=8192，Q3 → Q2 → Q1，因子 51290 → 48900 → 12046 |
+| [bgv-mod-switch-top](test/fhe/bgv-mod-switch-top.mlir) | N=128，t=786433，Q4 → Q3，因子 1 → 281588，同时导出输入和降层结果的别名 |
+
+夹具通过回归后可以输出确定性输入和参考结果。把下列命令中的 MLIR 文件换成同方案的候选用例，即可在出包机器上重建数据。
+
+```sh
+build-mlir/test/hpu-ckks-seal-test test/fhe/ckks-chain-level3.mlir build-mlir/st-ckks-vectors
+build-mlir/test/hpu-bfv-mod-switch-test test/fhe/bfv-mod-switch-product.mlir --seal build-mlir/st-bfv-vectors
+build-mlir/test/hpu-bgv-seal-test test/fhe/bgv-mod-switch-top.mlir build-mlir/st-bgv-vectors
+```
+
+每个目录包含 `inputs.rsp`、输入和 `reference.json` 及其引用的参考数据。CKKS 参考可用于下文的严格 V1 打包。BFV 参考按自然系数序写入，BGV 参考按递增 k 的 NTT 顺序写入。整数用例可将 `@inputs.rsp` 传给普通 `hpu-compile`，生成指令、DDR 镜像、DMA 清单和主机读回。响应文件记录本机绝对路径，换机时可用相同夹具重新生成。
 
 ## 生成严格 V1 应用包
 

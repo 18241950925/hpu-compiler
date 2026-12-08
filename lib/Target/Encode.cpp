@@ -2,7 +2,7 @@
 
 #include "Banks.h"
 #include "hpu/Dialect/Fhe/Fhe.h"
-#include "hpu/IR/Ckks.h"
+#include "hpu/IR/FheLowering.h"
 #include "mlir/IR/Verifier.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringSet.h"
@@ -362,7 +362,7 @@ FailureOr<CompiledKernel> compile(ModuleOp source, const TargetConfig &target) {
     auto entry = *functions.begin();
     if (entry.getNumResults() &&
         isa<fhe::CiphertextType>(entry.getResultTypes().front())) {
-      auto expanded = fhe::lowerCkksToPoly(source);
+      auto expanded = fhe::lowerFheToPoly(source);
       if (failed(expanded))
         return failure();
       polynomial = std::move(*expanded);

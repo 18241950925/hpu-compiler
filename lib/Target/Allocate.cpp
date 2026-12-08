@@ -72,7 +72,8 @@ private:
   llvm::DenseMap<Value, LiveValue> live;
   std::array<Value, objectCount> owners{};
   SmallVector<BufferOp> freeScratch;
-  llvm::MapVector<uint32_t, unsigned> modIds;
+  // Keep DenseMap's sentinel keys outside the supported u32 modulus range.
+  llvm::MapVector<uint64_t, unsigned> modIds;
   std::optional<unsigned> activeModulus;
   BufferOp modulusBuffer;
   llvm::DenseMap<std::pair<TemplateType, int64_t>, BufferOp> parameters;
@@ -143,8 +144,9 @@ LogicalResult Planner::prepare(func::FuncOp program) {
           "HPU resource planning: modulus table exceeds reserved lines");
     std::vector<uint32_t> records(lines * wordsPerLine, 0);
     for (auto [q, id] : modIds) {
-      uint64_t mu = barrettMu(q);
-      records[4 * id] = q;
+      auto modulus = uint32_t(q);
+      uint64_t mu = barrettMu(modulus);
+      records[4 * id] = modulus;
       records[4 * id + 1] = uint32_t(mu);
       records[4 * id + 2] = uint32_t(mu >> 32);
     }

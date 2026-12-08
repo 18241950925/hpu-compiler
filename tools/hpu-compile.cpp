@@ -213,7 +213,7 @@ int fail(Error error) {
 int main(int argc, char **argv) {
   InitLLVM init(argc, argv);
   cl::ParseCommandLineOptions(argc, argv,
-                              "Compile a polynomial or CKKS program for HPU\n");
+                              "Compile a polynomial or hpufhe program for HPU\n");
   if (packageV1 && (referencePath.empty() || inputFiles.empty() || emitIr))
     return fail(createStringError(
         "--package-v1 requires --reference and --input. Use --emit-ir with a flat compile"));

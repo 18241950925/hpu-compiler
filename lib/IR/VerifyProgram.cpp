@@ -3,7 +3,7 @@
 #include "hpu/Dialect/Fhe/Fhe.h"
 #include "hpu/Dialect/Poly/Poly.h"
 #include "hpu/Dialect/Target/Target.h"
-#include "hpu/IR/Ckks.h"
+#include "hpu/IR/FheLowering.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/DialectRegistry.h"
 #include "mlir/Pass/Pass.h"
@@ -128,7 +128,7 @@ struct VerifyProgramPass
 
 void registerPasses() {
   PassRegistration<VerifyProgramPass>();
-  fhe::registerCkksPasses();
+  fhe::registerFheLoweringPasses();
 }
 
 } // namespace hpu

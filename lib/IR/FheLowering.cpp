@@ -2,6 +2,7 @@
 
 #include "hpu/Dialect/Fhe/Fhe.h"
 #include "hpu/Dialect/Poly/Poly.h"
+#include "hpu/IR/FheLowering.h"
 #include "hpu/IR/Program.h"
 #include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/IR/Verifier.h"
@@ -59,8 +60,9 @@ struct Port {
 
 class Lowering {
 public:
-  Lowering(ModuleOp output, func::FuncOp source)
-      : output(output), source(source), builder(output.getContext()) {}
+  Lowering(ModuleOp output, func::FuncOp source, StringRef scheme)
+      : output(output), source(source), scheme(scheme),
+        builder(output.getContext()) {}
 
   LogicalResult run();
 
@@ -73,7 +75,8 @@ private:
   Port keyPort(EvaluationKeyType type, StringRef name, int64_t level,
                int64_t digit, int64_t component);
   void makeSignature(func::ReturnOp ret);
-  LogicalResult lower(Operation &op, int64_t node);
+  LogicalResult lowerCkks(Operation &op);
+  LogicalResult lowerModSwitch(Operation &op);
   Components relinearize(RelinearizeOp op, ContextOp context);
   Value changeDomain(Value input, bool inverse);
   Value select(Value input, ArrayRef<int64_t> basis);
@@ -89,6 +92,7 @@ private:
 
   ModuleOp output;
   func::FuncOp source;
+  StringRef scheme;
   func::FuncOp entry;
   OpBuilder builder;
   llvm::DenseSet<Value> live;
@@ -113,14 +117,15 @@ poly::RnsType Lowering::rns(ContextOp ctx, ArrayRef<int64_t> basis,
     auto ring = poly::RingOp::create(
         builder, ctx.getLoc(), ctx.getSymNameAttr(), ctx.getDegreeAttr(),
         builder.getDenseI64ArrayAttr(moduli), ctx.getRootsAttr());
-    ring->setAttr(
-        "hpupoly.ckks",
-        builder.getDictionaryAttr({
-            builder.getNamedAttr("q_count",
-                                 builder.getI64IntegerAttr(ctx.getQ().size())),
-            builder.getNamedAttr("digit_sizes", ctx.getDigitSizesAttr()),
-            builder.getNamedAttr("keyswitch", ctx.getKeyswitchAttr()),
-        }));
+    if (scheme == "ckks")
+      ring->setAttr(
+          "hpupoly.ckks",
+          builder.getDictionaryAttr({
+              builder.getNamedAttr("q_count",
+                                   builder.getI64IntegerAttr(ctx.getQ().size())),
+              builder.getNamedAttr("digit_sizes", ctx.getDigitSizesAttr()),
+              builder.getNamedAttr("keyswitch", ctx.getKeyswitchAttr()),
+          }));
   }
   return poly::RnsType::get(output.getContext(),
                             FlatSymbolRefAttr::get(ctx.getSymNameAttr()), basis,
@@ -129,7 +134,7 @@ poly::RnsType Lowering::rns(ContextOp ctx, ArrayRef<int64_t> basis,
 
 Port Lowering::ciphertextPort(CiphertextType type, StringRef name,
                               int64_t component) {
-  auto metadata = builder.getDictionaryAttr({
+  SmallVector<NamedAttribute> metadata{
       builder.getNamedAttr("kind", builder.getStringAttr("ciphertext")),
       builder.getNamedAttr("name", builder.getStringAttr(name)),
       builder.getNamedAttr("family", builder.getStringAttr(type.getFamily())),
@@ -137,11 +142,17 @@ Port Lowering::ciphertextPort(CiphertextType type, StringRef name,
       builder.getNamedAttr("components",
                            builder.getI64IntegerAttr(type.getComponents())),
       builder.getNamedAttr("component", builder.getI64IntegerAttr(component)),
-      builder.getNamedAttr("scale", type.getMetadata()),
-  });
+  };
+  if (scheme == "ckks")
+    metadata.push_back(builder.getNamedAttr("scale", type.getMetadata()));
+  else if (scheme == "bgv")
+    metadata.push_back(
+        builder.getNamedAttr("correction_factor", type.getMetadata()));
+  StringRef domain = scheme == "bfv" ? "coeff" : "ntt";
   return {
-      rns(context(type.getContextRef()), indices(0, type.getLevel()), "ntt"),
-      portName(name) + "/c" + std::to_string(component), metadata};
+      rns(context(type.getContextRef()), indices(0, type.getLevel()), domain),
+      portName(name) + "/c" + std::to_string(component),
+      builder.getDictionaryAttr(metadata)};
 }
 
 Port Lowering::keyPort(EvaluationKeyType type, StringRef name, int64_t level,
@@ -307,9 +318,7 @@ Components Lowering::relinearize(RelinearizeOp op, ContextOp ctx) {
   return result;
 }
 
-LogicalResult Lowering::lower(Operation &op, int64_t sourceNode) {
-  current = &op;
-  node = sourceNode;
+LogicalResult Lowering::lowerCkks(Operation &op) {
   Value outputValue = op.getResult(0);
   auto type = cast<CiphertextType>(outputValue.getType());
   ContextOp ctx = context(type.getContextRef());
@@ -350,25 +359,61 @@ LogicalResult Lowering::lower(Operation &op, int64_t sourceNode) {
   return success();
 }
 
+LogicalResult Lowering::lowerModSwitch(Operation &op) {
+  auto modSwitch = dyn_cast<ModSwitchOp>(op);
+  if (!modSwitch)
+    return op.emitOpError()
+           << scheme.upper()
+           << " mathematical lowering supports only hpufhe.mod_switch";
+
+  auto type = modSwitch.getResult().getType();
+  auto retained = indices(0, type.getLevel());
+  const auto &input = ciphertexts[modSwitch.getInput()];
+  Components result;
+  if (scheme == "bfv") {
+    for (Value component : input)
+      result.push_back(divide(component, retained));
+  } else {
+    auto ctx = context(type.getContextRef());
+    auto coefficients = rns(ctx, retained, "coeff");
+    for (Value component : input) {
+      Value reduced = emit<poly::DivideModTOp>(
+          coefficients, changeDomain(component, true), ctx.getTAttr());
+      result.push_back(changeDomain(reduced, false));
+    }
+  }
+  ciphertexts[modSwitch.getResult()] = std::move(result);
+  return success();
+}
+
 LogicalResult Lowering::run() {
   auto ret = cast<func::ReturnOp>(source.getBody().front().getTerminator());
-  for (Type type : source.getResultTypes()) {
+  auto isSchemeCiphertext = [&](Type type) {
     auto ct = dyn_cast<CiphertextType>(type);
-    if (!ct || context(ct.getContextRef()).getScheme() != "ckks")
-      return source.emitOpError(
-          "CKKS mathematical lowering requires CKKS ciphertext results");
-  }
+    return ct && context(ct.getContextRef()).getScheme() == scheme;
+  };
+  std::string schemeName = scheme.upper();
+  for (Type type : source.getResultTypes())
+    if (!isSchemeCiphertext(type))
+      return source.emitOpError()
+             << schemeName << " mathematical lowering requires " << schemeName
+             << " ciphertext results";
+
   for (BlockArgument arg : source.getArguments()) {
-    if (auto ct = dyn_cast<CiphertextType>(arg.getType())) {
-      if (context(ct.getContextRef()).getScheme() == "ckks")
-        continue;
-    } else if (auto key = dyn_cast<EvaluationKeyType>(arg.getType())) {
-      if (key.getPurpose() == "relin" &&
+    if (isSchemeCiphertext(arg.getType()))
+      continue;
+    if (scheme == "ckks") {
+      auto key = dyn_cast<EvaluationKeyType>(arg.getType());
+      if (key && key.getPurpose() == "relin" &&
           context(key.getContextRef()).getScheme() == "ckks")
         continue;
+      return emitError(arg.getLoc(),
+                       "CKKS mathematical lowering requires a CKKS "
+                       "ciphertext or relin key argument");
     }
-    return emitError(arg.getLoc(), "CKKS mathematical lowering requires a CKKS "
-                                   "ciphertext or relin key argument");
+    return emitError(arg.getLoc())
+           << schemeName << " mathematical lowering requires a " << schemeName
+           << " ciphertext argument";
   }
   live.insert(ret.operand_begin(), ret.operand_end());
   for (Operation &op :
@@ -382,9 +427,14 @@ LogicalResult Lowering::run() {
     }
   makeSignature(ret);
   for (auto [index, op] :
-       llvm::enumerate(source.getBody().front().without_terminator()))
-    if (live.contains(op.getResult(0)) && failed(lower(op, index)))
+       llvm::enumerate(source.getBody().front().without_terminator())) {
+    if (!live.contains(op.getResult(0)))
+      continue;
+    current = &op;
+    node = index;
+    if (failed(scheme == "ckks" ? lowerCkks(op) : lowerModSwitch(op)))
       return failure();
+  }
   SmallVector<Value> outputs;
   for (Value value : ret.getOperands())
     llvm::append_range(outputs, ciphertexts[value]);
@@ -392,37 +442,53 @@ LogicalResult Lowering::run() {
   return success();
 }
 
-struct LowerCkksPass : PassWrapper<LowerCkksPass, OperationPass<ModuleOp>> {
-  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerCkksPass)
+template <bool CkksOnly>
+struct LowerFhePass
+    : PassWrapper<LowerFhePass<CkksOnly>, OperationPass<ModuleOp>> {
+  MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(LowerFhePass)
 
-  StringRef getArgument() const final { return "hpu-lower-ckks"; }
+  StringRef getArgument() const final {
+    return CkksOnly ? "hpu-lower-ckks" : "hpu-lower-fhe";
+  }
   StringRef getDescription() const final {
-    return "Expand CKKS ciphertext and Hybrid key operations to hpupoly";
+    return CkksOnly
+               ? "Expand CKKS ciphertext and Hybrid key operations to hpupoly"
+               : "Expand supported hpufhe programs to hpupoly";
   }
   void getDependentDialects(DialectRegistry &registry) const override {
     registry.insert<poly::HpuPolyDialect, func::FuncDialect>();
   }
   void runOnOperation() override {
-    auto module = getOperation();
-    auto lowered = lowerCkksToPoly(module);
+    auto module = this->getOperation();
+    auto lowered = CkksOnly ? lowerCkksToPoly(module) : lowerFheToPoly(module);
     if (failed(lowered))
-      return signalPassFailure();
+      return this->signalPassFailure();
     module->setAttrs((**lowered)->getAttrDictionary());
     module->getRegion(0).takeBody((**lowered)->getRegion(0));
   }
 };
 
-} // namespace
-
-FailureOr<OwningOpRef<ModuleOp>> lowerCkksToPoly(ModuleOp source) {
+FailureOr<OwningOpRef<ModuleOp>> lowerToPoly(ModuleOp source, StringRef scheme) {
   if (failed(mlir::verify(source)) || failed(hpu::verifyProgram(source)))
     return failure();
   auto entry = *source.getOps<func::FuncOp>().begin();
+  if (scheme.empty()) {
+    auto ct = dyn_cast<CiphertextType>(entry.getResultTypes().front());
+    if (!ct)
+      return entry.emitOpError(
+          "mathematical lowering requires ciphertext results");
+    auto context = SymbolTable::lookupNearestSymbolFrom<ContextOp>(
+        entry, ct.getContextRef());
+    scheme = context.getScheme();
+    if (scheme != "ckks" && scheme != "bfv" && scheme != "bgv")
+      return entry.emitOpError("mathematical lowering does not support scheme ")
+             << scheme;
+  }
   source.getContext()->getOrLoadDialect<poly::HpuPolyDialect>();
   OwningOpRef<ModuleOp> lowered = ModuleOp::create(source.getLoc());
   if (auto target = source->getAttr("hpu.target"))
     (*lowered)->setAttr("hpu.target", target);
-  if (failed(Lowering(*lowered, entry).run()))
+  if (failed(Lowering(*lowered, entry, scheme).run()))
     return failure();
 
   ConversionTarget legal(*source.getContext());
@@ -436,6 +502,21 @@ FailureOr<OwningOpRef<ModuleOp>> lowerCkksToPoly(ModuleOp source) {
   return lowered;
 }
 
-void registerCkksPasses() { PassRegistration<LowerCkksPass>(); }
+} // namespace
+
+FailureOr<OwningOpRef<ModuleOp>> lowerCkksToPoly(ModuleOp source) {
+  return lowerToPoly(source, "ckks");
+}
+
+FailureOr<OwningOpRef<ModuleOp>> lowerFheToPoly(ModuleOp source) {
+  return lowerToPoly(source, {});
+}
+
+void registerCkksPasses() { PassRegistration<LowerFhePass<true>>(); }
+
+void registerFheLoweringPasses() {
+  registerCkksPasses();
+  PassRegistration<LowerFhePass<false>>();
+}
 
 } // namespace hpu::fhe
